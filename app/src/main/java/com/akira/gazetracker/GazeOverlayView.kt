@@ -15,15 +15,15 @@ class GazeOverlayView @JvmOverloads constructor(
 ) : View(context, attrs) {
 
     data class GazeRay(
-        val primaryOrigin: PointF,   // 1 mata dominan (R/L sesuai POV wajah & retina)
-        val primaryTarget: PointF,   // ujung sightline
-        val assistOrigin: PointF?,   // mata kedua sebagai assist
-        val assistTarget: PointF?,   // garis tipis putus-putus
+        val primaryOrigin: PointF,   // mata utama sesuai arah pandang/POV
+        val primaryTarget: PointF,   // ujung sightline mengikuti arah iris + pose (tanpa magnet liar)
+        val assistOrigin: PointF?,   // mata assist (garis tipis putus-putus)
+        val assistTarget: PointF?,   // paralel tipis ke arah yang sama
         val primaryEyeLabel: String, // "R" atau "L"
         val confidence: Float,       // 0..1
         val lockStrength: Float,     // 0..1
         val estimatedDistCm: Float,  // estimasi jarak mata -> objek (cm)
-        val label: String,           // "LOCKED", "OBJECT", "FACE", "SIDE", "SCAN", "GAZE"
+        val label: String,           // "OBJECT", "FACE", "SIDE", "SCAN", "GAZE"
         val isSnappedToTarget: Boolean
     )
 
@@ -41,7 +41,7 @@ class GazeOverlayView @JvmOverloads constructor(
         style = Paint.Style.FILL
     }
     private val primaryLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(240, 255, 255, 255)
+        color = Color.argb(245, 255, 255, 255)
         style = Paint.Style.STROKE
         strokeWidth = 3.5f
         strokeCap = Paint.Cap.ROUND
@@ -71,13 +71,8 @@ class GazeOverlayView @JvmOverloads constructor(
         style = Paint.Style.STROKE
         strokeWidth = 3f
     }
-    private val targetLockedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#10B981")
-        style = Paint.Style.STROKE
-        strokeWidth = 3.4f
-    }
     private val targetFreePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(190, 255, 255, 255)
+        color = Color.argb(195, 255, 255, 255)
         style = Paint.Style.STROKE
         strokeWidth = 2.2f
     }
@@ -129,12 +124,12 @@ class GazeOverlayView @JvmOverloads constructor(
                 canvas.drawCircle(ax, ay, 5f, assistDotPaint)
             }
 
-            val alpha = (115 + (r.confidence * 140).toInt()).coerceIn(95, 255)
+            val alpha = (120 + (r.confidence * 135).toInt()).coerceIn(100, 255)
             primaryLinePaint.alpha = alpha
-            primaryLinePaint.color = if (r.lockStrength > 0.55f) Color.parseColor("#A7F3D0") else Color.WHITE
+            primaryLinePaint.color = Color.WHITE
             canvas.drawLine(px, py, ptx, pty, primaryLinePaint)
 
-            // Gambar tick interval jarak dalam cm di sepanjang garis direksi
+            // Tick interval jarak dalam cm di sepanjang garis direksi
             val dx = ptx - px
             val dy = pty - py
             val lenPx = hypot(dx, dy)
@@ -148,7 +143,6 @@ class GazeOverlayView @JvmOverloads constructor(
                     val my = py + dy * frac
                     canvas.drawLine(mx - nx * 6f, my - ny * 6f, mx + nx * 6f, my + ny * 6f, tickPaint)
                 }
-                // Label jarak cm di tengah garis
                 val midX = px + dx * 0.52f
                 val midY = py + dy * 0.52f
                 val cmStr = "${r.estimatedDistCm.toInt()} cm"
@@ -157,28 +151,21 @@ class GazeOverlayView @JvmOverloads constructor(
                 canvas.drawText(cmStr, midX - ctw / 2f, midY - 4f, cmTextPaint)
             }
 
-            // Reticle di mata utama
             canvas.drawCircle(px, py, 20f, primaryRingPaint)
             canvas.drawCircle(px, py, 5.5f, primaryCorePaint)
 
             val tPaint = when {
-                r.lockStrength > 0.55f -> targetLockedPaint
                 !r.isSnappedToTarget -> targetFreePaint
                 r.label == "FACE" -> targetFacePaint
                 else -> targetObjectPaint
             }
-            val radius = when {
-                r.lockStrength > 0.55f -> 15f
-                r.isSnappedToTarget -> 13f
-                else -> 7f
-            }
+            val radius = if (r.isSnappedToTarget) 13f else 7f
             canvas.drawCircle(ptx, pty, radius, tPaint)
-            if (r.isSnappedToTarget || r.lockStrength > 0.55f) {
+            if (r.isSnappedToTarget) {
                 canvas.drawCircle(ptx, pty, 3.8f, tPaint)
             }
 
-            val lockPct = if (r.lockStrength > 0.30f) " L${(r.lockStrength * 100).toInt()}%" else ""
-            val tag = "[${r.primaryEyeLabel}] ${r.label} ~${r.estimatedDistCm.toInt()}cm$lockPct"
+            val tag = "[${r.primaryEyeLabel}] ${r.label} ~${r.estimatedDistCm.toInt()}cm"
             val tw = labelTextPaint.measureText(tag)
             val bx = (ptx + 14f).coerceIn(offsetX, offsetX + drawnW - tw - 16f)
             val by = (pty - 12f).coerceIn(offsetY + 28f, offsetY + drawnH - 8f)

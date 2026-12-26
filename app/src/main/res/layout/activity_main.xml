@@ -107,7 +107,7 @@
             android:background="#99000000"
             android:paddingHorizontal="6dp"
             android:paddingVertical="2dp"
-            android:text="DEPTH CM + FIXATION GATE"
+            android:text="DIRECTIONAL GAZE v7"
             android:textColor="#FFFFFF"
             android:textSize="10sp" />
     </FrameLayout>
