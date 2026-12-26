@@ -50,21 +50,24 @@ class MainActivity : AppCompatActivity() {
         val height: Int,
         val primaryEyeLabel: String,
         val assistEyeLabel: String,
+        val estDistCm: Float,
         val rays: List<GazeOverlayView.GazeRay>,
         val hSmooth: Float,
         val vSmooth: Float
     )
 
-    // State pelacakan target persisten (VOR fixation lock) agar tidak mudah terdistract
+    // State fixation lock dengan gating ketat agar tidak halu saat mata melirik kanan/kiri
     private class FixationLock {
         var anchor: PointF? = null
         var kind: String = "OBJECT"
-        var strength: Float = 0f // 0..1
+        var strength: Float = 0f
+        var stableHits: Int = 0
         var missCount: Int = 0
 
         fun reset() {
             anchor = null
             strength = 0f
+            stableHits = 0
             missCount = 0
         }
     }
@@ -212,11 +215,12 @@ class MainActivity : AppCompatActivity() {
 
                 var smoothH = 0f
                 var smoothV = 0f
+                var smoothDistCm = 0f
                 var prevYaw = 0f
                 var prevPitch = 0f
                 var prevRawH = 0f
                 var prevRawV = 0f
-                var dominantIsRight = true
+                var dominantIsLeft = false
                 var eyeSwitchCooldown = 0
                 val fixationLock = FixationLock()
 
@@ -231,8 +235,9 @@ class MainActivity : AppCompatActivity() {
                         val result = faceLandmarker?.detect(mpImage)
                         val rays = mutableListOf<GazeOverlayView.GazeRay>()
                         var cropBmp: Bitmap? = null
-                        var framePrimaryEye = if (dominantIsRight) "R" else "L"
-                        var frameAssistEye = if (dominantIsRight) "L" else "R"
+                        var framePrimaryEye = if (dominantIsLeft) "L" else "R"
+                        var frameAssistEye = if (dominantIsLeft) "R" else "L"
+                        var frameDistCm = smoothDistCm
 
                         if (result != null && result.faceLandmarks().isNotEmpty()) {
                             val faceTargets = buildFaceTargets(result)
@@ -242,7 +247,7 @@ class MainActivity : AppCompatActivity() {
                                 if (lm.size <= 477) continue
 
                                 val nose = lm[1]
-                                val cheekL = lm[234]
+                                val cheekL = lm[234] // sisi kanan subjek / kiri gambar jika tidak mirror
                                 val cheekR = lm[454]
                                 val fore = lm[10]
                                 val chin = lm[152]
@@ -252,7 +257,10 @@ class MainActivity : AppCompatActivity() {
                                 val yawApprox = (((nose.x() - cheekL.x()) / faceW) - 0.5f) * 2.2f
                                 val pitchApprox = (((nose.y() - fore.y()) / faceH) - 0.52f) * 2.2f
 
-                                // Hitung geometri & keterbukaan kedua mata (R = kanan pada frame/landmark 33..133, L = 362..263)
+                                // Hitung jarak wajah ke kamera dalam cm memakai IPD/lebar wajah rata-rata (~14.5 cm)
+                                val estimatedFaceDistCm = (14.5f * 0.85f / faceW).coerceIn(22f, 180f)
+
+                                // Landmark kedua mata
                                 val rOuter = lm[33]; val rInner = lm[133]
                                 val rTop = lm[159]; val rBottom = lm[145]; val rIris = lm[468]
 
@@ -271,51 +279,63 @@ class MainActivity : AppCompatActivity() {
                                 val lHRatio = ((lIris.x() - lOuter.x()) / ((lInner.x() - lOuter.x()).takeIf { abs(it) > 0.001f } ?: 0.001f) - 0.5f) * 2f
                                 val lVRatio = ((lIris.y() - lTop.y()) / ((lBottom.y() - lTop.y()).takeIf { abs(it) > 0.001f } ?: 0.001f) - 0.5f) * 2f
 
-                                // Dinamis ganti mata utama (R/L) berdasarkan sudut wajah (yaw) & visibilitas retina (rW/lW + rOpen/lOpen)
-                                // Hysteresis + cooldown supaya tidak kedip bolak-balik saat wajah menghadap depan
-                                val rScore = rOpen * 1.4f + (rW / faceW) * 2.2f + (if (yawApprox < -0.15f) 0.25f else 0f)
-                                val lScore = lOpen * 1.4f + (lW / faceW) * 2.2f + (if (yawApprox > 0.15f) 0.25f else 0f)
+                                // PERBAIKAN PERTUKARAN PRIMARY/ASSIST:
+                                // Saat POV di sebelah kiri wajah (hidung bergeser menjauhi cheekR, yaw < -0.10),
+                                // mata di sisi kiri wajah subjek / yang lebih dekat ke kamera punya kedalaman z lebih kecil & lebar piksel lebih besar.
+                                val rMidX = (rOuter.x() + rInner.x()) / 2f
+                                val lMidX = (lOuter.x() + lInner.x()) / 2f
+                                val rMidZ = (rOuter.z() + rInner.z()) / 2f
+                                val lMidZ = (lOuter.z() + lInner.z()) / 2f
 
-                                val useRightPrimary = if (idx == 0) {
+                                // Semakin negatif Z = semakin dekat ke kamera!
+                                val zAdvantageLeft = (rMidZ - lMidZ) * 8.0f
+                                val widthAdvantageLeft = (lW - rW) * 14.0f
+                                val noseDistAdvantageLeft = (abs(lMidX - cheekL.x()) - abs(rMidX - cheekR.x())) * 1.5f
+                                val openAdvantageLeft = (lOpen - rOpen) * 1.2f
+
+                                val leftDominanceScore = zAdvantageLeft + widthAdvantageLeft + noseDistAdvantageLeft + openAdvantageLeft
+
+                                val useLeftPrimary = if (idx == 0) {
                                     if (eyeSwitchCooldown > 0) eyeSwitchCooldown--
-                                    val wantRight = rScore >= lScore
-                                    if (wantRight != dominantIsRight && abs(rScore - lScore) > 0.08f && eyeSwitchCooldown == 0) {
-                                        dominantIsRight = wantRight
-                                        eyeSwitchCooldown = 3
+                                    val wantLeft = leftDominanceScore > 0f
+                                    // Hysteresis tipis agar cepat ganti saat POV pindah ke kiri tapi tidak blink
+                                    if (wantLeft != dominantIsLeft && abs(leftDominanceScore) > 0.12f && eyeSwitchCooldown == 0) {
+                                        dominantIsLeft = wantLeft
+                                        eyeSwitchCooldown = 2
                                     }
-                                    dominantIsRight
+                                    dominantIsLeft
                                 } else {
-                                    rScore >= lScore
+                                    leftDominanceScore > 0f
                                 }
 
-                                val pLabel = if (useRightPrimary) "R" else "L"
-                                val aLabel = if (useRightPrimary) "L" else "R"
+                                val pLabel = if (useLeftPrimary) "L" else "R"
+                                val aLabel = if (useLeftPrimary) "R" else "L"
 
-                                val pOrigin = if (useRightPrimary) PointF(rIris.x(), rIris.y()) else PointF(lIris.x(), lIris.y())
-                                val aOrigin = if (useRightPrimary) PointF(lIris.x(), lIris.y()) else PointF(rIris.x(), rIris.y())
-                                val pOpen = if (useRightPrimary) rOpen else lOpen
-                                val aOpen = if (useRightPrimary) lOpen else rOpen
+                                val pOrigin = if (useLeftPrimary) PointF(lIris.x(), lIris.y()) else PointF(rIris.x(), rIris.y())
+                                val aOrigin = if (useLeftPrimary) PointF(rIris.x(), rIris.y()) else PointF(lIris.x(), lIris.y())
+                                val pOpen = if (useLeftPrimary) lOpen else rOpen
+                                val aOpen = if (useLeftPrimary) rOpen else lOpen
 
-                                val rawH = (if (useRightPrimary) rHRatio else lHRatio).coerceIn(-1.2f, 1.2f)
-                                val rawV = (if (useRightPrimary) rVRatio else lVRatio).coerceIn(-1.2f, 1.2f)
+                                val rawH = (if (useLeftPrimary) lHRatio else rHRatio).coerceIn(-1.2f, 1.2f)
+                                val rawV = (if (useLeftPrimary) lVRatio else rVRatio).coerceIn(-1.2f, 1.2f)
 
-                                // Deteksi VOR (Vestibulo-Ocular Reflex): saat kepala bergerak ke satu arah (dYaw),
-                                // tetapi mata mengkompensasi berlawanan arah (dRawH) -> mata sedang mengunci objek!
                                 val dYaw = yawApprox - prevYaw
                                 val dPitch = pitchApprox - prevPitch
                                 val dRawH = rawH - prevRawH
                                 val dRawV = rawV - prevRawV
 
-                                val vorHorizontal = (abs(dYaw) > 0.02f && dYaw * dRawH < -0.0005f)
-                                val vorVertical = (abs(dPitch) > 0.02f && dPitch * dRawV < -0.0005f)
-                                val isVorLocking = (vorHorizontal || vorVertical)
+                                // Deteksi saccade (melirik cepat kanan/kiri) untuk memutus lock palsu!
+                                val isSaccade = abs(dRawH) > 0.16f || abs(dRawV) > 0.16f
+
+                                val vorHorizontal = (abs(dYaw) > 0.025f && dYaw * dRawH < -0.0008f)
+                                val vorVertical = (abs(dPitch) > 0.025f && dPitch * dRawV < -0.0008f)
+                                val isVorLocking = !isSaccade && (vorHorizontal || vorVertical)
 
                                 val lidFactor = ((pOpen - 0.07f) / 0.14f).coerceIn(0.18f, 1.0f)
                                 val sideFactor = (1f - (abs(yawApprox) * 0.45f)).coerceIn(0.4f, 1.0f)
 
-                                // World-space gaze estimation (mengurangi efek putaran kepala berlebih saat mata mengunci)
-                                val headWeightH = if (isVorLocking) 0.35f else (1f - 0.42f * sideFactor)
-                                val hEst = (rawH * 0.72f + yawApprox * headWeightH).coerceIn(-1f, 1f)
+                                val headWeightH = if (isVorLocking) 0.30f else (1f - 0.40f * sideFactor)
+                                val hEst = (rawH * 0.78f + yawApprox * headWeightH).coerceIn(-1f, 1f)
                                 val vEst = (rawV * lidFactor + pitchApprox * (1f - lidFactor * 0.5f) - (if (pOpen < 0.11f) 0.22f else 0f))
                                     .coerceIn(-1f, 1f)
 
@@ -326,14 +346,14 @@ class MainActivity : AppCompatActivity() {
                                     (pOrigin.y + vEst * reach * 1.0f).coerceIn(0.02f, 0.98f)
                                 )
 
-                                // Deteksi kandidat objek di sepanjang koridor ray (termasuk objek di atas meja)
+                                // Hanya cari objek di sepanjang koridor ray yang benar-benar searah mata
                                 val objectTargets = detectDirectionalObjectTargets(raw, pOrigin, projPoint, result)
                                 val otherCandidates = (faceTargets + objectTargets).filterNot {
                                     hypot(it.point.x - nose.x(), it.point.y - nose.y()) < 0.08f
                                 }
 
                                 val snapped = if (idx == 0) {
-                                    updateFixationLock(fixationLock, pOrigin, projPoint, otherCandidates, isVorLocking)
+                                    updateFixationLockStrict(fixationLock, pOrigin, projPoint, otherCandidates, isVorLocking, isSaccade)
                                 } else {
                                     snapSimple(pOrigin, projPoint, otherCandidates)
                                 }
@@ -342,6 +362,14 @@ class MainActivity : AppCompatActivity() {
                                 val snappedKind = snapped.second
                                 val isSnapped = snappedKind != null
                                 val lockStrength = if (idx == 0) fixationLock.strength else 0f
+
+                                // Estimasi jarak interval dari mata ke objek target dalam satuan CM
+                                // Menggunakan skala wajah-ke-kamera (cm per unit koordinat frame) + faktor perspektif vertikal (meja/depan)
+                                val rayLenNorm = hypot(finalTarget.x - pOrigin.x, finalTarget.y - pOrigin.y)
+                                val cmPerUnit = 14.5f / faceW
+                                val planarCm = rayLenNorm * cmPerUnit
+                                val depthFactor = (1.0f + (1.0f - abs(hEst)) * 0.35f + (if (vEst > 0.2f) 0.15f else 0.05f))
+                                val rawDistCm = (planarCm * depthFactor + estimatedFaceDistCm * 0.18f).coerceIn(10f, 250f)
 
                                 val assistTarget = if (aOpen > 0.06f) {
                                     PointF(
@@ -353,9 +381,11 @@ class MainActivity : AppCompatActivity() {
                                 if (idx == 0) {
                                     framePrimaryEye = pLabel
                                     frameAssistEye = aLabel
-                                    val emaAlpha = if (lockStrength > 0.45f) 0.18f else 0.30f
+                                    val emaAlpha = if (isSaccade) 0.55f else if (lockStrength > 0.5f) 0.20f else 0.32f
                                     smoothH = smoothH * (1f - emaAlpha) + hEst * emaAlpha
                                     smoothV = smoothV * (1f - emaAlpha) + vEst * emaAlpha
+                                    smoothDistCm = if (smoothDistCm == 0f) rawDistCm else smoothDistCm * 0.72f + rawDistCm * 0.28f
+                                    frameDistCm = smoothDistCm
                                     prevYaw = yawApprox
                                     prevPitch = pitchApprox
                                     prevRawH = rawH
@@ -364,12 +394,11 @@ class MainActivity : AppCompatActivity() {
                                 }
 
                                 val label = when {
+                                    isSaccade -> "SCAN"
                                     lockStrength > 0.55f -> "LOCKED"
                                     snappedKind == "FACE" -> "FACE"
                                     snappedKind == "OBJECT" -> "OBJECT"
                                     abs(yawApprox) > 0.55f -> "SIDE"
-                                    vEst > 0.32f -> "DOWN"
-                                    vEst < -0.35f -> "UP"
                                     else -> "GAZE"
                                 }
 
@@ -382,6 +411,7 @@ class MainActivity : AppCompatActivity() {
                                         primaryEyeLabel = pLabel,
                                         confidence = confidence,
                                         lockStrength = lockStrength,
+                                        estimatedDistCm = frameDistCm,
                                         label = label,
                                         isSnappedToTarget = isSnapped
                                     )
@@ -407,6 +437,7 @@ class MainActivity : AppCompatActivity() {
                                 height = raw.height,
                                 primaryEyeLabel = framePrimaryEye,
                                 assistEyeLabel = frameAssistEye,
+                                estDistCm = frameDistCm,
                                 rays = rays,
                                 hSmooth = smoothH,
                                 vSmooth = smoothV
@@ -461,7 +492,6 @@ class MainActivity : AppCompatActivity() {
         return list
     }
 
-    // Deteksi objek terarah (di sepanjang koridor gaze ray & area meja/bawah) berbasis kontras gradien lokal
     private fun detectDirectionalObjectTargets(
         frame: Bitmap,
         origin: PointF,
@@ -494,11 +524,10 @@ class MainActivity : AppCompatActivity() {
                 val vx = nx - origin.x
                 val vy = ny - origin.y
                 val vLen = hypot(vx, vy)
-                if (vLen < 0.08f || vLen > 0.65f) continue
+                if (vLen < 0.08f || vLen > 0.60f) continue
 
-                // Cosinus sudut terhadap arah pandang mata
                 val dot = (vx * dirX + vy * dirY) / vLen
-                if (dot < 0.70f) continue // hanya objek yang searah mata (~45 derajat)
+                if (dot < 0.80f) continue // Lebih ketat (~36 derajat) agar tidak halu ke objek samping
 
                 val c = lum(small.getPixel(x, y))
                 val grad = (
@@ -508,7 +537,6 @@ class MainActivity : AppCompatActivity() {
                     abs(c - lum(small.getPixel(x, y + 1)))
                 ) / 4f
 
-                // Prioritaskan objek kontras tinggi yang tepat segaris dengan ray
                 val weighted = grad * (dot * dot)
                 if (weighted > bestScore) {
                     bestScore = weighted
@@ -518,56 +546,68 @@ class MainActivity : AppCompatActivity() {
         }
         small.recycle()
 
-        if (bestPt != null && bestScore > 10f) {
-            list.add(CandidateTarget(bestPt, "OBJECT", 0.85f))
+        if (bestPt != null && bestScore > 14f) {
+            list.add(CandidateTarget(bestPt, "OBJECT", 0.82f))
         }
         return list
     }
 
-    private fun updateFixationLock(
+    // Perbaikan anti-halu:
+    // - Butuh 3 frame stabil berturut-turut sebelum masuk status LOCKED
+    // - Langsung lepas lock jika terdeteksi saccade (melirik cepat kanan/kiri)
+    // - Radius pelepasan diperketat dari 0.28 -> 0.18 agar tidak salah ngunci objek lain
+    private fun updateFixationLockStrict(
         lock: FixationLock,
         origin: PointF,
         proj: PointF,
         candidates: List<CandidateTarget>,
-        isVorLocking: Boolean
+        isVorLocking: Boolean,
+        isSaccade: Boolean
     ): Pair<PointF, String?> {
-        // 1. Cek apakah kandidat baru berada di dekat anchor yang sudah terkunci
+        if (isSaccade) {
+            lock.reset()
+            return proj to null
+        }
+
         val currentAnchor = lock.anchor
-        if (currentAnchor != null && lock.strength > 0.15f) {
+        if (currentAnchor != null) {
             val anchorDistToProj = hypot(currentAnchor.x - proj.x, currentAnchor.y - proj.y)
             val nearAnchor = candidates.minByOrNull { hypot(it.point.x - currentAnchor.x, it.point.y - currentAnchor.y) }
             val nearDist = nearAnchor?.let { hypot(it.point.x - currentAnchor.x, it.point.y - currentAnchor.y) } ?: Float.MAX_VALUE
 
-            // Jika VOR aktif (kepala gerak tapi mata mengunci) atau proyeksi masih di sekitar objek
-            if (isVorLocking || anchorDistToProj < 0.28f) {
-                if (nearAnchor != null && nearDist < 0.12f) {
+            if (anchorDistToProj < 0.18f || (isVorLocking && anchorDistToProj < 0.24f)) {
+                lock.stableHits++
+                lock.missCount = 0
+                if (nearAnchor != null && nearDist < 0.10f) {
                     lock.anchor = PointF(
                         currentAnchor.x * 0.72f + nearAnchor.point.x * 0.28f,
                         currentAnchor.y * 0.72f + nearAnchor.point.y * 0.28f
                     )
                     lock.kind = nearAnchor.kind
                 }
-                lock.strength = (lock.strength + (if (isVorLocking) 0.14f else 0.08f)).coerceAtMost(1.0f)
-                lock.missCount = 0
-                return lock.anchor!! to lock.kind
+                if (lock.stableHits >= 3) {
+                    lock.strength = (lock.strength + 0.16f).coerceAtMost(1.0f)
+                } else {
+                    lock.strength = 0.20f
+                }
+                return lock.anchor!! to (if (lock.stableHits >= 3) lock.kind else null)
             } else {
                 lock.missCount++
-                lock.strength = (lock.strength - 0.18f).coerceAtLeast(0f)
-                if (lock.missCount <= 3) {
-                    // Tahan sebentar agar tidak gampang loncat saat melirik singkat
-                    return currentAnchor to lock.kind
-                } else {
+                lock.strength = (lock.strength - 0.35f).coerceAtLeast(0f)
+                if (lock.missCount >= 2 || lock.strength <= 0.1f) {
                     lock.reset()
+                } else {
+                    return currentAnchor to lock.kind
                 }
             }
         }
 
-        // 2. Cari kandidat target baru untuk mulai mengunci
         val best = snapSimple(origin, proj, candidates)
         if (best.second != null) {
             lock.anchor = best.first
             lock.kind = best.second!!
-            lock.strength = 0.40f
+            lock.stableHits = 1
+            lock.strength = 0.15f
             lock.missCount = 0
         }
         return best
@@ -585,13 +625,13 @@ class MainActivity : AppCompatActivity() {
             val dOrig = hypot(c.point.x - origin.x, c.point.y - origin.y)
             if (dOrig < 0.06f) continue
             val score = dProj / c.weight
-            if (dProj < 0.25f && score < bestScore) {
+            if (dProj < 0.20f && score < bestScore) {
                 bestScore = score
                 best = c
             }
         }
         return if (best != null) {
-            val blend = if (best.kind == "FACE") 0.7f else 0.65f
+            val blend = if (best.kind == "FACE") 0.65f else 0.55f
             PointF(
                 (proj.x * (1f - blend) + best.point.x * blend).coerceIn(0.02f, 0.98f),
                 (proj.y * (1f - blend) + best.point.y * blend).coerceIn(0.02f, 0.98f)
@@ -636,7 +676,7 @@ class MainActivity : AppCompatActivity() {
         eyeGraph.setCurrentIndex(index)
         seekBar.progress = index
         tvEyeDetailTitle.text = "Eye detail [${f.primaryEyeLabel}]"
-        tvModeBadge.text = "PRIMARY: ${f.primaryEyeLabel} | ASSIST: ${f.assistEyeLabel}"
+        tvModeBadge.text = "PRIMARY: ${f.primaryEyeLabel} | ASSIST: ${f.assistEyeLabel} | EST: ~${f.estDistCm.toInt()} cm"
         val dur = frames.last().timeMs / 1000.0
         tvTime.text = "${"%.1f".format(f.timeMs / 1000.0)}s / ${"%.1f".format(dur)}s"
     }

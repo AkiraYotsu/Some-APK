@@ -1,6 +1,6 @@
-# Gaze Tracker (Android) v5
+# Gaze Tracker (Android) v6
 
-Upgrade v5:
-- **VOR (Vestibulo-Ocular Reflex) Fixation Lock:** saat kepala digerakkan tetapi mata mengunci objek di meja, arah gaze dikompensasi berlawanan rotasi kepala sehingga target tidak gampang loncat/terdistract (`LOCKED`, hijau).
-- **Deteksi objek terarah (directional saliency):** memindai area sekitar koridor ray (termasuk objek di atas meja) memakai kontras gradien lokal yang dikali skor kesearahan (`dot^2`).
-- **Switch mata utama (`R`/`L`) otomatis & dinamis:** berganti tergantung sudut wajah (`yaw`) dan skor visibilitas retina (`eyeOpen + lebar mata`), dengan hysteresis + cooldown agar tidak berkedip. Panel **Eye detail** dan badge **`PRIMARY / ASSIST`** ikut berubah sesuai mata yang dominan.
+Upgrade v6:
+- **Fix halu / over-locking:** gating 3 frame stabil (`stableHits >= 3`) sebelum masuk `LOCKED`, radius pelepasan diperketat, dan langsung putus lock saat terdeteksi `SCAN` / saccade (melirik cepat kanan/kiri).
+- **Perbaikan pemilihan Primary/Assist (`L`/`R`) di POV samping:** menggunakan **kedalaman Z (`landmark.z()`) + lebar mata piksel + bukaan mata**, sehingga saat kamera di kiri wajah, mata kiri tidak lagi kalah dari mata kanan.
+- **Estimasi jarak mata ke objek dalam satuan `cm`:** menampilkan interval tick di garis direksi serta label `XX cm` di tengah garis & badge atas, dihitung dari rasio lebar wajah terhadap kamera (~14.5 cm) + proyeksi panjang ray & sudut pandang.

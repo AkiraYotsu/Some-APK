@@ -92,10 +92,10 @@
             android:layout_height="wrap_content"
             android:layout_gravity="top|start"
             android:layout_margin="8dp"
-            android:background="#AA000000"
+            android:background="#BB000000"
             android:paddingHorizontal="8dp"
             android:paddingVertical="3dp"
-            android:text="PRIMARY: - | ASSIST: -"
+            android:text="PRIMARY: - | ASSIST: - | EST: -- cm"
             android:textColor="#E2E8F0"
             android:textSize="10sp" />
 
@@ -107,7 +107,7 @@
             android:background="#99000000"
             android:paddingHorizontal="6dp"
             android:paddingVertical="2dp"
-            android:text="VOR + TARGET LOCK"
+            android:text="DEPTH CM + FIXATION GATE"
             android:textColor="#FFFFFF"
             android:textSize="10sp" />
     </FrameLayout>
