@@ -12,9 +12,9 @@ class EyeGraphView @JvmOverloads constructor(
     context: Context, attrs: AttributeSet? = null
 ) : View(context, attrs) {
 
-    private val maxPoints = 60
-    private val hHistory = ArrayDeque<Float>()
-    private val vHistory = ArrayDeque<Float>()
+    private var hAll: List<Float> = emptyList()
+    private var vAll: List<Float> = emptyList()
+    private var currentIndex: Int = 0
 
     private val hPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#3B82F6")
@@ -30,18 +30,27 @@ class EyeGraphView @JvmOverloads constructor(
         color = Color.parseColor("#2E2E36")
         strokeWidth = 2f
     }
+    private val cursorPaint = Paint().apply {
+        color = Color.argb(200, 255, 255, 255)
+        strokeWidth = 2.5f
+    }
 
-    fun pushSample(h: Float, v: Float) {
-        if (hHistory.size >= maxPoints) hHistory.removeFirst()
-        if (vHistory.size >= maxPoints) vHistory.removeFirst()
-        hHistory.addLast(h.coerceIn(-1f, 1f))
-        vHistory.addLast(v.coerceIn(-1f, 1f))
+    fun setTimeline(hSeries: List<Float>, vSeries: List<Float>) {
+        hAll = hSeries
+        vAll = vSeries
+        currentIndex = 0
+        invalidate()
+    }
+
+    fun setCurrentIndex(index: Int) {
+        currentIndex = index.coerceIn(0, (hAll.size - 1).coerceAtLeast(0))
         invalidate()
     }
 
     fun clear() {
-        hHistory.clear()
-        vHistory.clear()
+        hAll = emptyList()
+        vAll = emptyList()
+        currentIndex = 0
         invalidate()
     }
 
@@ -52,24 +61,29 @@ class EyeGraphView @JvmOverloads constructor(
         val midY = h / 2f
 
         canvas.drawLine(0f, midY, w, midY, gridPaint)
-        if (hHistory.size < 2) return
+        if (hAll.size < 2) return
 
-        val stepX = w / (maxPoints - 1)
+        val stepX = w / (hAll.size - 1).coerceAtLeast(1)
         val hPath = Path()
         val vPath = Path()
 
-        hHistory.forEachIndexed { i, value ->
+        for (i in hAll.indices) {
             val x = i * stepX
-            val y = midY - value * (h * 0.4f)
-            if (i == 0) hPath.moveTo(x, y) else hPath.lineTo(x, y)
-        }
-        vHistory.forEachIndexed { i, value ->
-            val x = i * stepX
-            val y = midY - value * (h * 0.4f)
-            if (i == 0) vPath.moveTo(x, y) else vPath.lineTo(x, y)
+            val yh = midY - hAll[i].coerceIn(-1f, 1f) * (h * 0.42f)
+            val yv = midY - vAll[i].coerceIn(-1f, 1f) * (h * 0.42f)
+            if (i == 0) {
+                hPath.moveTo(x, yh)
+                vPath.moveTo(x, yv)
+            } else {
+                hPath.lineTo(x, yh)
+                vPath.lineTo(x, yv)
+            }
         }
 
         canvas.drawPath(hPath, hPaint)
         canvas.drawPath(vPath, vPaint)
+
+        val cx = currentIndex * stepX
+        canvas.drawLine(cx, 0f, cx, h, cursorPaint)
     }
 }

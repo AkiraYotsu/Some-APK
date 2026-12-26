@@ -1,9 +1,7 @@
-# Gaze Tracker (Android)
+# Gaze Tracker (Android) v2
 
-Proyek Android Kotlin + MediaPipe Face Landmarker untuk membaca arah mata dari video, lengkap dengan:
-- Overlay *simulated sightline*
-- Crop *Eye detail* (3.0x)
-- Grafik *Eye movement* (Horizontal & Vertical)
-
-## Build di GitHub Actions
-Push ke branch `main` atau jalankan **workflow_dispatch** di tab **Actions**, lalu unduh artifact `gaze-tracker-debug-apk`.
+Android Kotlin + MediaPipe Face Landmarker dengan mode **pre-process & smooth replay**:
+- Memproses seluruh video dulu (dengan progress bar) dan menyimpan frame + crop mata ke cache lokal
+- Playback ulang mulus dengan **Play/Pause**, **Replay**, dan **SeekBar**
+- Akurasi lebih stabil: rata-rata **kedua mata (kanan & kiri)** + **EMA smoothing**
+- Grafik **Eye movement** menampilkan seluruh timeline + garis indikator posisi playback

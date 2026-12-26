@@ -13,8 +13,8 @@ class GazeOverlayView @JvmOverloads constructor(
 ) : View(context, attrs) {
 
     data class GazeData(
-        val eyeCenter: PointF,
-        val targetPoint: PointF,
+        val eyeCenter: PointF,   // normalized 0..1
+        val targetPoint: PointF, // normalized 0..1
         val hVal: Float,
         val vVal: Float
     )
@@ -29,7 +29,7 @@ class GazeOverlayView @JvmOverloads constructor(
         strokeWidth = 3f
     }
     private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(210, 255, 255, 255)
+        color = Color.argb(215, 255, 255, 255)
         style = Paint.Style.STROKE
         strokeWidth = 3f
     }
@@ -37,11 +37,16 @@ class GazeOverlayView @JvmOverloads constructor(
         color = Color.parseColor("#3B82F6")
         style = Paint.Style.FILL
     }
+    private val targetPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#F97316")
+        style = Paint.Style.STROKE
+        strokeWidth = 2.5f
+    }
 
     fun updateGazes(list: List<GazeData>, srcW: Int, srcH: Int) {
         gazes = list
-        frameWidth = srcW.toFloat()
-        frameHeight = srcH.toFloat()
+        frameWidth = srcW.toFloat().coerceAtLeast(1f)
+        frameHeight = srcH.toFloat().coerceAtLeast(1f)
         invalidate()
     }
 
@@ -62,8 +67,9 @@ class GazeOverlayView @JvmOverloads constructor(
             val ty = offsetY + g.targetPoint.y * drawnH
 
             canvas.drawLine(sx, sy, tx, ty, linePaint)
-            canvas.drawCircle(sx, sy, 22f, circlePaint)
-            canvas.drawCircle(sx, sy, 6f, dotPaint)
+            canvas.drawCircle(sx, sy, 20f, circlePaint)
+            canvas.drawCircle(sx, sy, 5f, dotPaint)
+            canvas.drawCircle(tx, ty, 6f, targetPaint)
         }
     }
 }

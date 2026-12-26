@@ -6,6 +6,7 @@
     android:orientation="vertical"
     android:padding="12dp">
 
+    <!-- Top controls -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
@@ -19,6 +20,14 @@
             android:layout_height="wrap_content"
             android:text="Pilih Video" />
 
+        <Button
+            android:id="@+id/btnPlayPause"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:enabled="false"
+            android:text="Play" />
+
         <TextView
             android:id="@+id/tvStatus"
             android:layout_width="0dp"
@@ -27,13 +36,14 @@
             android:layout_marginStart="12dp"
             android:text="Siap"
             android:textColor="#CCCCCC"
-            android:textSize="13sp" />
+            android:textSize="12sp" />
     </LinearLayout>
 
+    <!-- Main Video Frame + Overlay -->
     <FrameLayout
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_weight="1.6"
+        android:layout_weight="1.5"
         android:background="#000000">
 
         <ImageView
@@ -46,6 +56,35 @@
             android:id="@+id/gazeOverlay"
             android:layout_width="match_parent"
             android:layout_height="match_parent" />
+
+        <!-- Progress bar overlay saat pre-processing -->
+        <LinearLayout
+            android:id="@+id/layoutProcessing"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:background="#CC000000"
+            android:gravity="center"
+            android:orientation="vertical"
+            android:padding="24dp"
+            android:visibility="gone">
+
+            <ProgressBar
+                android:id="@+id/progressBar"
+                style="?android:attr/progressBarStyleHorizontal"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:max="100"
+                android:progress="0" />
+
+            <TextView
+                android:id="@+id/tvProgressDetail"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:text="Memproses frame... 0%"
+                android:textColor="#FFFFFF"
+                android:textSize="13sp" />
+        </LinearLayout>
 
         <TextView
             android:layout_width="wrap_content"
@@ -60,13 +99,51 @@
             android:textSize="10sp" />
     </FrameLayout>
 
+    <!-- Seekbar for smooth replay & scrubbing -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:layout_marginTop="6dp">
+
+        <TextView
+            android:id="@+id/tvTime"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="0.0s / 0.0s"
+            android:textColor="#AAAAAA"
+            android:textSize="11sp"
+            android:layout_marginEnd="8dp" />
+
+        <SeekBar
+            android:id="@+id/seekBar"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:enabled="false" />
+
+        <Button
+            android:id="@+id/btnReplay"
+            style="?android:attr/buttonBarButtonStyle"
+            android:layout_width="wrap_content"
+            android:layout_height="36dp"
+            android:minWidth="0dp"
+            android:paddingHorizontal="10dp"
+            android:enabled="false"
+            android:text="Replay"
+            android:textSize="11sp" />
+    </LinearLayout>
+
+    <!-- Bottom Panels -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_weight="1"
-        android:layout_marginTop="10dp"
+        android:layout_marginTop="8dp"
         android:orientation="horizontal">
 
+        <!-- Panel Eye Detail -->
         <LinearLayout
             android:layout_width="0dp"
             android:layout_height="match_parent"
@@ -106,6 +183,7 @@
                 android:background="#000000" />
         </LinearLayout>
 
+        <!-- Panel Eye Movement Graph -->
         <LinearLayout
             android:layout_width="0dp"
             android:layout_height="match_parent"
