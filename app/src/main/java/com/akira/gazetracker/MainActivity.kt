@@ -262,14 +262,14 @@ class MainActivity : AppCompatActivity() {
                                 val rW = hypot(rInner.x() - rOuter.x(), rInner.y() - rOuter.y()).coerceAtLeast(0.001f)
                                 val rH = hypot(rBottom.x() - rTop.x(), rBottom.y() - rTop.y()).coerceAtLeast(0.001f)
                                 val rOpen = (rH / rW).coerceIn(0f, 0.5f)
-                                val rHRatio = ((rIris.x() - rOuter.x()) / (rInner.x() - rOuter.x()).takeIf { abs(it) > 0.001f } ?: 0.001f - 0.5f) * 2f
-                                val rVRatio = ((rIris.y() - rTop.y()) / (rBottom.y() - rTop.y()).takeIf { abs(it) > 0.001f } ?: 0.001f - 0.5f) * 2f
+                                val rHRatio = ((rIris.x() - rOuter.x()) / ((rInner.x() - rOuter.x()).takeIf { abs(it) > 0.001f } ?: 0.001f) - 0.5f) * 2f
+                                val rVRatio = ((rIris.y() - rTop.y()) / ((rBottom.y() - rTop.y()).takeIf { abs(it) > 0.001f } ?: 0.001f) - 0.5f) * 2f
 
                                 val lW = hypot(lInner.x() - lOuter.x(), lInner.y() - lOuter.y()).coerceAtLeast(0.001f)
                                 val lH = hypot(lBottom.x() - lTop.x(), lBottom.y() - lTop.y()).coerceAtLeast(0.001f)
                                 val lOpen = (lH / lW).coerceIn(0f, 0.5f)
-                                val lHRatio = ((lIris.x() - lOuter.x()) / (lInner.x() - lOuter.x()).takeIf { abs(it) > 0.001f } ?: 0.001f - 0.5f) * 2f
-                                val lVRatio = ((lIris.y() - lTop.y()) / (lBottom.y() - lTop.y()).takeIf { abs(it) > 0.001f } ?: 0.001f - 0.5f) * 2f
+                                val lHRatio = ((lIris.x() - lOuter.x()) / ((lInner.x() - lOuter.x()).takeIf { abs(it) > 0.001f } ?: 0.001f) - 0.5f) * 2f
+                                val lVRatio = ((lIris.y() - lTop.y()) / ((lBottom.y() - lTop.y()).takeIf { abs(it) > 0.001f } ?: 0.001f) - 0.5f) * 2f
 
                                 // Dinamis ganti mata utama (R/L) berdasarkan sudut wajah (yaw) & visibilitas retina (rW/lW + rOpen/lOpen)
                                 // Hysteresis + cooldown supaya tidak kedip bolak-balik saat wajah menghadap depan
