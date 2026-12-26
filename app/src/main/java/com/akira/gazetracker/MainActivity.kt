@@ -2,12 +2,14 @@ package com.akira.gazetracker
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Color
 import android.graphics.PointF
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.LruCache
 import android.view.View
 import android.widget.Button
 import android.widget.ImageView
@@ -22,14 +24,23 @@ import com.google.mediapipe.framework.image.BitmapImageBuilder
 import com.google.mediapipe.tasks.core.BaseOptions
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarker
+import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarkerResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import kotlin.math.abs
+import kotlin.math.hypot
 
 class MainActivity : AppCompatActivity() {
+
+    private data class CandidateTarget(
+        val point: PointF,
+        val kind: String, // "FACE" atau "OBJECT"
+        val weight: Float
+    )
 
     private data class ProcessedFrame(
         val timeMs: Long,
@@ -37,7 +48,7 @@ class MainActivity : AppCompatActivity() {
         val cropPath: String?,
         val width: Int,
         val height: Int,
-        val gazes: List<GazeOverlayView.GazeData>,
+        val rays: List<GazeOverlayView.GazeRay>,
         val hSmooth: Float,
         val vSmooth: Float
     )
@@ -59,6 +70,7 @@ class MainActivity : AppCompatActivity() {
     private var processJob: Job? = null
 
     private val frames = mutableListOf<ProcessedFrame>()
+    private val bitmapCache = object : LruCache<String, Bitmap>(24) {}
     private var currentIdx = 0
     private var isPlaying = false
     private val stepMs = 80L
@@ -141,7 +153,7 @@ class MainActivity : AppCompatActivity() {
         val options = FaceLandmarker.FaceLandmarkerOptions.builder()
             .setBaseOptions(baseOptions)
             .setRunningMode(RunningMode.IMAGE)
-            .setNumFaces(2)
+            .setNumFaces(4)
             .build()
 
         faceLandmarker = FaceLandmarker.createFromOptions(this, options)
@@ -151,6 +163,7 @@ class MainActivity : AppCompatActivity() {
         processJob?.cancel()
         pausePlayback()
         frames.clear()
+        bitmapCache.evictAll()
         eyeGraph.clear()
 
         btnPlayPause.isEnabled = false
@@ -178,6 +191,7 @@ class MainActivity : AppCompatActivity() {
                 var stepIdx = 0L
                 var smoothH = 0f
                 var smoothV = 0f
+                var prevTarget: PointF? = null
 
                 while (timeMs <= durationMs) {
                     val rawFull = retriever.getFrameAtTime(
@@ -188,12 +202,28 @@ class MainActivity : AppCompatActivity() {
                         val raw = scaleDownIfNeeded(rawFull, 720)
                         val mpImage = BitmapImageBuilder(raw).build()
                         val result = faceLandmarker?.detect(mpImage)
-                        val gazes = mutableListOf<GazeOverlayView.GazeData>()
+                        val rays = mutableListOf<GazeOverlayView.GazeRay>()
                         var cropBmp: Bitmap? = null
 
                         if (result != null && result.faceLandmarks().isNotEmpty()) {
-                            for ((idx, lm) in result.faceLandmarks().withIndex()) {
+                            val faceTargets = buildFaceTargets(result)
+                            val saliencyTargets = detectSaliencyTargets(raw, result)
+                            val candidates = faceTargets + saliencyTargets
+                            val faces = result.faceLandmarks()
+
+                            for ((idx, lm) in faces.withIndex()) {
                                 if (lm.size <= 477) continue
+
+                                val nose = lm[1]
+                                val cheekL = lm[234]
+                                val cheekR = lm[454]
+                                val fore = lm[10]
+                                val chin = lm[152]
+
+                                val faceW = (cheekR.x() - cheekL.x()).coerceAtLeast(0.001f)
+                                val faceH = (chin.y() - fore.y()).coerceAtLeast(0.001f)
+                                val yawApprox = (((nose.x() - cheekL.x()) / faceW) - 0.5f) * 2.2f
+                                val pitchApprox = (((nose.y() - fore.y()) / faceH) - 0.52f) * 2.2f
 
                                 val rOuter = lm[33]; val rInner = lm[133]
                                 val rTop = lm[159]; val rBottom = lm[145]; val rIris = lm[468]
@@ -203,29 +233,84 @@ class MainActivity : AppCompatActivity() {
 
                                 val rW = (rInner.x() - rOuter.x()).coerceAtLeast(0.001f)
                                 val rH = (rBottom.y() - rTop.y()).coerceAtLeast(0.001f)
+                                val rOpen = (rH / rW).coerceIn(0f, 0.5f)
                                 val rHRatio = ((rIris.x() - rOuter.x()) / rW - 0.5f) * 2f
                                 val rVRatio = ((rIris.y() - rTop.y()) / rH - 0.5f) * 2f
 
                                 val lW = (lInner.x() - lOuter.x()).coerceAtLeast(0.001f)
                                 val lH = (lBottom.y() - lTop.y()).coerceAtLeast(0.001f)
+                                val lOpen = (lH / lW).coerceIn(0f, 0.5f)
                                 val lHRatio = ((lIris.x() - lOuter.x()) / lW - 0.5f) * 2f
                                 val lVRatio = ((lIris.y() - lTop.y()) / lH - 0.5f) * 2f
 
-                                val hRatio = ((rHRatio + lHRatio) / 2f).coerceIn(-1f, 1f)
-                                val vRatio = ((rVRatio + lVRatio) / 2f).coerceIn(-1f, 1f)
+                                val useRightPrimary = (rOpen + (1f - abs(yawApprox)) * 0.1f) >=
+                                    (lOpen + (1f - abs(yawApprox)) * 0.1f)
+
+                                val pOrigin = if (useRightPrimary) PointF(rIris.x(), rIris.y()) else PointF(lIris.x(), lIris.y())
+                                val aOrigin = if (useRightPrimary) PointF(lIris.x(), lIris.y()) else PointF(rIris.x(), rIris.y())
+                                val pOpen = if (useRightPrimary) rOpen else lOpen
+                                val aOpen = if (useRightPrimary) lOpen else rOpen
+
+                                val rawH = if (useRightPrimary) rHRatio else lHRatio
+                                val rawV = if (useRightPrimary) rVRatio else lVRatio
+
+                                val lidFactor = ((pOpen - 0.08f) / 0.14f).coerceIn(0.15f, 1.0f)
+                                val sideFactor = (1f - (abs(yawApprox) * 0.55f)).coerceIn(0.35f, 1.0f)
+
+                                val hEst = (rawH * 0.65f * sideFactor + yawApprox * (1f - 0.45f * sideFactor)).coerceIn(-1f, 1f)
+                                val vEst = (rawV * lidFactor + pitchApprox * (1f - lidFactor * 0.55f) - (if (pOpen < 0.11f) 0.22f else 0f))
+                                    .coerceIn(-1f, 1f)
+
+                                val confidence = (lidFactor * 0.65f + sideFactor * 0.35f).coerceIn(0.15f, 1.0f)
+
+                                val reach = (0.14f + 0.26f * confidence).coerceIn(0.12f, 0.42f)
+                                val projPoint = PointF(
+                                    (pOrigin.x + hEst * reach * 1.35f).coerceIn(0.02f, 0.98f),
+                                    (pOrigin.y + vEst * reach * 0.95f).coerceIn(0.02f, 0.98f)
+                                )
+
+                                val otherCandidates = candidates.filterNot {
+                                    hypot(it.point.x - nose.x(), it.point.y - nose.y()) < 0.08f
+                                }
+                                val snapped = snapToTarget(pOrigin, projPoint, otherCandidates, prevTarget)
+                                val finalTarget = snapped.first
+                                val snappedKind = snapped.second
+                                val isSnapped = snappedKind != null
+
+                                val assistTarget = if (aOpen > 0.07f) {
+                                    PointF(
+                                        (finalTarget.x * 0.85f + (aOrigin.x + hEst * reach) * 0.15f).coerceIn(0.02f, 0.98f),
+                                        (finalTarget.y * 0.85f + (aOrigin.y + vEst * reach * 0.8f) * 0.15f).coerceIn(0.02f, 0.98f)
+                                    )
+                                } else null
 
                                 if (idx == 0) {
-                                    smoothH = smoothH * 0.72f + hRatio * 0.28f
-                                    smoothV = smoothV * 0.72f + vRatio * 0.28f
-                                    cropBmp = cropEye(raw, rIris.x(), rIris.y())
+                                    smoothH = smoothH * 0.7f + hEst * 0.3f
+                                    smoothV = smoothV * 0.7f + vEst * 0.3f
+                                    prevTarget = finalTarget
+                                    cropBmp = cropEye(raw, pOrigin.x, pOrigin.y)
                                 }
 
-                                val eyeCenter = PointF((rIris.x() + lIris.x()) / 2f, (rIris.y() + lIris.y()) / 2f)
-                                val target = PointF(
-                                    (eyeCenter.x + (if (idx == 0) smoothH else hRatio) * 0.28f).coerceIn(0f, 1f),
-                                    (eyeCenter.y + (if (idx == 0) smoothV else vRatio) * 0.18f).coerceIn(0f, 1f)
+                                val label = when {
+                                    snappedKind == "FACE" -> "FACE"
+                                    snappedKind == "OBJECT" -> "OBJECT"
+                                    abs(yawApprox) > 0.55f -> "SIDE"
+                                    vEst > 0.32f -> "DOWN"
+                                    vEst < -0.35f -> "UP"
+                                    else -> "GAZE"
+                                }
+
+                                rays.add(
+                                    GazeOverlayView.GazeRay(
+                                        primaryOrigin = pOrigin,
+                                        primaryTarget = finalTarget,
+                                        assistOrigin = if (aOpen > 0.07f) aOrigin else null,
+                                        assistTarget = assistTarget,
+                                        confidence = confidence,
+                                        label = label,
+                                        isSnappedToTarget = isSnapped
+                                    )
                                 )
-                                gazes.add(GazeOverlayView.GazeData(eyeCenter, target, hRatio, vRatio))
                             }
                         }
 
@@ -245,7 +330,7 @@ class MainActivity : AppCompatActivity() {
                                 cropPath = cropPath,
                                 width = raw.width,
                                 height = raw.height,
-                                gazes = gazes,
+                                rays = rays,
                                 hSmooth = smoothH,
                                 vSmooth = smoothV
                             )
@@ -289,6 +374,93 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun buildFaceTargets(result: FaceLandmarkerResult): List<CandidateTarget> {
+        val list = mutableListOf<CandidateTarget>()
+        for (lm in result.faceLandmarks()) {
+            if (lm.size <= 152) continue
+            val nose = lm[1]
+            val mouth = lm[13]
+            list.add(CandidateTarget(PointF(nose.x(), nose.y()), "FACE", 1.0f))
+            list.add(CandidateTarget(PointF(mouth.x(), mouth.y()), "FACE", 0.72f))
+        }
+        return list
+    }
+
+    private fun detectSaliencyTargets(frame: Bitmap, result: FaceLandmarkerResult): List<CandidateTarget> {
+        val gridX = 12
+        val gridY = 8
+        val small = Bitmap.createScaledBitmap(frame, gridX, gridY, true)
+        val faceCenters = result.faceLandmarks().mapNotNull { lm ->
+            if (lm.size > 1) PointF(lm[1].x(), lm[1].y()) else null
+        }
+
+        val targets = mutableListOf<CandidateTarget>()
+        var bestScore = 0f
+        var bestPt: PointF? = null
+
+        for (y in 1 until gridY - 1) {
+            for (x in 1 until gridX - 1) {
+                val nx = x.toFloat() / (gridX - 1)
+                val ny = y.toFloat() / (gridY - 1)
+                if (faceCenters.any { hypot(it.x - nx, it.y - ny) < 0.16f }) continue
+
+                val c = lum(small.getPixel(x, y))
+                val diff = (
+                    abs(c - lum(small.getPixel(x - 1, y))) +
+                    abs(c - lum(small.getPixel(x + 1, y))) +
+                    abs(c - lum(small.getPixel(x, y - 1))) +
+                    abs(c - lum(small.getPixel(x, y + 1)))
+                ) / 4f
+                if (diff > bestScore) {
+                    bestScore = diff
+                    bestPt = PointF(nx, ny)
+                }
+            }
+        }
+        small.recycle()
+
+        if (bestPt != null && bestScore > 18f) {
+            targets.add(CandidateTarget(bestPt, "OBJECT", 0.55f))
+        }
+        return targets
+    }
+
+    private fun lum(pixel: Int): Float {
+        return 0.299f * Color.red(pixel) + 0.587f * Color.green(pixel) + 0.114f * Color.blue(pixel)
+    }
+
+    private fun snapToTarget(
+        origin: PointF,
+        proj: PointF,
+        candidates: List<CandidateTarget>,
+        prevTarget: PointF?
+    ): Pair<PointF, String?> {
+        var best: CandidateTarget? = null
+        var bestScore = Float.MAX_VALUE
+
+        for (c in candidates) {
+            val distToProj = hypot(c.point.x - proj.x, c.point.y - proj.y)
+            val distFromOrigin = hypot(c.point.x - origin.x, c.point.y - origin.y)
+            if (distFromOrigin < 0.06f) continue
+            val prevBonus = if (prevTarget != null) hypot(c.point.x - prevTarget.x, c.point.y - prevTarget.y) * 0.15f else 0f
+            val score = distToProj / c.weight + prevBonus
+            if (distToProj < 0.24f && score < bestScore) {
+                bestScore = score
+                best = c
+            }
+        }
+
+        if (best != null) {
+            val blend = if (best.kind == "FACE") 0.65f else 0.45f
+            val blended = PointF(
+                (proj.x * (1f - blend) + best.point.x * blend).coerceIn(0.02f, 0.98f),
+                (proj.y * (1f - blend) + best.point.y * blend).coerceIn(0.02f, 0.98f)
+            )
+            return blended to best.kind
+        }
+        return proj to null
+    }
+
     private fun startPlayback() {
         if (frames.isEmpty()) return
         if (currentIdx >= frames.lastIndex) currentIdx = 0
@@ -304,14 +476,19 @@ class MainActivity : AppCompatActivity() {
         handler.removeCallbacks(playbackRunnable)
     }
 
+    private fun decodeCached(path: String): Bitmap? {
+        bitmapCache.get(path)?.let { return it }
+        return BitmapFactory.decodeFile(path)?.also { bitmapCache.put(path, it) }
+    }
+
     private fun renderFrame(index: Int) {
         if (index !in frames.indices) return
         val f = frames[index]
-        BitmapFactory.decodeFile(f.framePath)?.let { ivVideoFrame.setImageBitmap(it) }
+        decodeCached(f.framePath)?.let { ivVideoFrame.setImageBitmap(it) }
         if (f.cropPath != null) {
-            BitmapFactory.decodeFile(f.cropPath)?.let { ivEyeCrop.setImageBitmap(it) }
+            decodeCached(f.cropPath)?.let { ivEyeCrop.setImageBitmap(it) }
         }
-        gazeOverlay.updateGazes(f.gazes, f.width, f.height)
+        gazeOverlay.updateRays(f.rays, f.width, f.height)
         eyeGraph.setCurrentIndex(index)
         seekBar.progress = index
         val dur = frames.last().timeMs / 1000.0
@@ -352,6 +529,7 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
         pausePlayback()
         processJob?.cancel()
+        bitmapCache.evictAll()
         faceLandmarker?.close()
     }
 }
