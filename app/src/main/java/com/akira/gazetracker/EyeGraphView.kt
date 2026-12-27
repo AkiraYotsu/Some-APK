@@ -8,13 +8,15 @@ import android.graphics.Path
 import android.util.AttributeSet
 import android.view.View
 
+/** Grafik arah pandang: H = kiri/kanan, V = atas/bawah (skala +-45 derajat). Latar hijau = fiksasi. */
 class EyeGraphView @JvmOverloads constructor(
     context: Context, attrs: AttributeSet? = null
 ) : View(context, attrs) {
 
-    private var hAll: List<Float> = emptyList()
-    private var vAll: List<Float> = emptyList()
-    private var currentIndex: Int = 0
+    private var hAll = FloatArray(0)
+    private var vAll = FloatArray(0)
+    private var fixed = BooleanArray(0)
+    private var currentIndex = 0
 
     private val hPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#3B82F6")
@@ -30,15 +32,17 @@ class EyeGraphView @JvmOverloads constructor(
         color = Color.parseColor("#2E2E36")
         strokeWidth = 2f
     }
+    private val fixPaint = Paint().apply { color = Color.argb(38, 16, 185, 129) }
     private val cursorPaint = Paint().apply {
         color = Color.argb(200, 255, 255, 255)
         strokeWidth = 2.5f
     }
 
-    fun setTimeline(hSeries: List<Float>, vSeries: List<Float>) {
-        hAll = hSeries
-        vAll = vSeries
-        currentIndex = 0
+    /** NaN = tidak ada pembacaan pada frame itu. */
+    fun setTimeline(h: FloatArray, v: FloatArray, fixation: BooleanArray) {
+        hAll = h
+        vAll = v
+        fixed = fixation
         invalidate()
     }
 
@@ -48,10 +52,25 @@ class EyeGraphView @JvmOverloads constructor(
     }
 
     fun clear() {
-        hAll = emptyList()
-        vAll = emptyList()
+        setTimeline(FloatArray(0), FloatArray(0), BooleanArray(0))
         currentIndex = 0
-        invalidate()
+    }
+
+    private fun path(values: FloatArray, stepX: Float, midY: Float): Path {
+        val path = Path()
+        var pen = false
+        for (i in values.indices) {
+            val value = values[i]
+            if (value.isNaN()) {
+                pen = false
+                continue
+            }
+            val x = i * stepX
+            val y = midY - value.coerceIn(-1f, 1f) * (height * 0.42f)
+            if (pen) path.lineTo(x, y) else path.moveTo(x, y)
+            pen = true
+        }
+        return path
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -59,30 +78,17 @@ class EyeGraphView @JvmOverloads constructor(
         val w = width.toFloat()
         val h = height.toFloat()
         val midY = h / 2f
-
-        canvas.drawLine(0f, midY, w, midY, gridPaint)
-        if (hAll.size < 2) return
-
-        val stepX = w / (hAll.size - 1).coerceAtLeast(1)
-        val hPath = Path()
-        val vPath = Path()
-
-        for (i in hAll.indices) {
-            val x = i * stepX
-            val yh = midY - hAll[i].coerceIn(-1f, 1f) * (h * 0.42f)
-            val yv = midY - vAll[i].coerceIn(-1f, 1f) * (h * 0.42f)
-            if (i == 0) {
-                hPath.moveTo(x, yh)
-                vPath.moveTo(x, yv)
-            } else {
-                hPath.lineTo(x, yh)
-                vPath.lineTo(x, yv)
-            }
+        if (hAll.size < 2) {
+            canvas.drawLine(0f, midY, w, midY, gridPaint)
+            return
         }
-
-        canvas.drawPath(hPath, hPaint)
-        canvas.drawPath(vPath, vPaint)
-
+        val stepX = w / (hAll.size - 1)
+        for (i in fixed.indices) {
+            if (fixed[i]) canvas.drawRect(i * stepX, 0f, (i + 1) * stepX, h, fixPaint)
+        }
+        canvas.drawLine(0f, midY, w, midY, gridPaint)
+        canvas.drawPath(path(hAll, stepX, midY), hPaint)
+        canvas.drawPath(path(vAll, stepX, midY), vPaint)
         val cx = currentIndex * stepX
         canvas.drawLine(cx, 0f, cx, h, cursorPaint)
     }

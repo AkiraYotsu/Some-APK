@@ -1,60 +1,60 @@
 package com.akira.gazetracker
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Color
 import android.graphics.PointF
-import android.media.MediaMetadataRetriever
+import android.graphics.RectF
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.text.InputType
 import android.util.LruCache
 import android.view.View
 import android.widget.Button
+import android.widget.CheckBox
+import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.SeekBar
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
-import com.google.mediapipe.framework.image.BitmapImageBuilder
-import com.google.mediapipe.tasks.core.BaseOptions
-import com.google.mediapipe.tasks.vision.core.RunningMode
-import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarker
-import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarkerResult
+import com.akira.gazetracker.core.AnalysisResult
+import com.akira.gazetracker.core.Box
+import com.akira.gazetracker.core.Calibration
+import com.akira.gazetracker.core.EyeSide
+import com.akira.gazetracker.core.FrameGaze
+import com.akira.gazetracker.core.GazeAnalyzer
+import com.akira.gazetracker.core.GazeState
+import com.akira.gazetracker.core.GazeTarget
+import com.akira.gazetracker.core.PinholeCamera
+import com.akira.gazetracker.core.SceneResult
+import com.akira.gazetracker.core.TargetResolver
+import com.akira.gazetracker.core.TrackedBox
+import com.akira.gazetracker.core.Vec2
+import com.akira.gazetracker.core.pitchOf
+import com.akira.gazetracker.core.projectRay
+import com.akira.gazetracker.core.toDeg
+import com.akira.gazetracker.core.yawOf
+import java.util.Locale
+import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
-import java.io.FileOutputStream
-import kotlin.math.abs
-import kotlin.math.hypot
 
 class MainActivity : AppCompatActivity() {
 
-    private data class CandidateTarget(
-        val point: PointF,
-        val kind: String, // "FACE" atau "OBJECT"
-        val weight: Float
-    )
-
-    private data class ProcessedFrame(
-        val timeMs: Long,
-        val framePath: String,
-        val cropPath: String?,
-        val width: Int,
-        val height: Int,
-        val primaryEyeLabel: String,
-        val assistEyeLabel: String,
-        val estDistCm: Float,
-        val rays: List<GazeOverlayView.GazeRay>,
-        val hSmooth: Float,
-        val vSmooth: Float
-    )
+    private class Result(val camera: PinholeCamera, val analysis: AnalysisResult, val scene: SceneResult)
 
     private lateinit var ivVideoFrame: ImageView
     private lateinit var ivEyeCrop: ImageView
@@ -66,28 +66,35 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvModeBadge: TextView
     private lateinit var seekBar: SeekBar
     private lateinit var btnPlayPause: Button
-    private lateinit var btnReplay: Button
+    private lateinit var cbMirror: CheckBox
+    private lateinit var cbFront: CheckBox
     private lateinit var layoutProcessing: LinearLayout
     private lateinit var progressBar: ProgressBar
     private lateinit var tvProgressDetail: TextView
+    private lateinit var resultControls: List<View>
 
-    private var faceLandmarker: FaceLandmarker? = null
+    private val prefs by lazy { getSharedPreferences("gaze", Context.MODE_PRIVATE) }
+    private var session: VideoAnalyzer.Session? = null
+    private var result: Result? = null
     private var processJob: Job? = null
-
-    private val frames = mutableListOf<ProcessedFrame>()
+    private var analysisJob: Job? = null
     private val bitmapCache = object : LruCache<String, Bitmap>(24) {}
     private var currentIdx = 0
     private var isPlaying = false
-    private val stepMs = 80L
-
+    private var playStartWall = 0L
+    private var playStartMedia = 0L
     private val handler = Handler(Looper.getMainLooper())
-    private val playbackRunnable = object : Runnable {
+
+    private val playbackRunnable: Runnable = object : Runnable {
         override fun run() {
-            if (!isPlaying || frames.isEmpty()) return
+            val frames = result?.analysis?.frames ?: return
+            if (!isPlaying) return
+            // Ikuti waktu asli video; frame dilewati bila render tertinggal.
+            val media = playStartMedia + (SystemClock.uptimeMillis() - playStartWall)
+            while (currentIdx < frames.lastIndex && frames[currentIdx + 1].timeMs <= media) currentIdx++
             renderFrame(currentIdx)
             if (currentIdx < frames.lastIndex) {
-                currentIdx++
-                handler.postDelayed(this, stepMs)
+                handler.postDelayed(this, (frames[currentIdx + 1].timeMs - media).coerceIn(1L, 250L))
             } else {
                 isPlaying = false
                 btnPlayPause.text = "Play"
@@ -98,7 +105,7 @@ class MainActivity : AppCompatActivity() {
     private val pickVideo = registerForActivityResult(
         ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
-        if (uri != null) preprocessVideo(uri)
+        if (uri != null) processVideo(uri)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -115,31 +122,54 @@ class MainActivity : AppCompatActivity() {
         tvModeBadge = findViewById(R.id.tvModeBadge)
         seekBar = findViewById(R.id.seekBar)
         btnPlayPause = findViewById(R.id.btnPlayPause)
-        btnReplay = findViewById(R.id.btnReplay)
+        cbMirror = findViewById(R.id.cbMirror)
+        cbFront = findViewById(R.id.cbFront)
         layoutProcessing = findViewById(R.id.layoutProcessing)
         progressBar = findViewById(R.id.progressBar)
         tvProgressDetail = findViewById(R.id.tvProgressDetail)
+
+        val btnReplay: Button = findViewById(R.id.btnReplay)
+        val btnPrev: Button = findViewById(R.id.btnPrev)
+        val btnNext: Button = findViewById(R.id.btnNext)
+        val btnCalibGaze: Button = findViewById(R.id.btnCalibGaze)
+        val btnCalibDist: Button = findViewById(R.id.btnCalibDist)
+        val btnReset: Button = findViewById(R.id.btnResetCalib)
+        resultControls = listOf(btnPlayPause, btnReplay, btnPrev, btnNext, seekBar, btnCalibGaze, btnCalibDist)
 
         findViewById<Button>(R.id.btnPickVideo).setOnClickListener {
             pausePlayback()
             pickVideo.launch("video/*")
         }
-
-        btnPlayPause.setOnClickListener {
-            if (isPlaying) pausePlayback() else startPlayback()
+        btnPlayPause.setOnClickListener { if (isPlaying) pausePlayback() else startPlayback() }
+        btnReplay.setOnClickListener {
+            currentIdx = 0
+            startPlayback()
+        }
+        btnPrev.setOnClickListener { step(-1) }
+        btnNext.setOnClickListener { step(1) }
+        btnCalibGaze.setOnClickListener { calibrateGaze() }
+        btnCalibDist.setOnClickListener { calibrateDistance() }
+        btnReset.setOnClickListener {
+            prefs.edit().remove("offYaw").remove("offPitch").remove("distScale").apply()
+            toast("Kalibrasi dihapus")
+            reanalyze()
         }
 
-        btnReplay.setOnClickListener {
-            if (frames.isNotEmpty()) {
-                currentIdx = 0
-                startPlayback()
-            }
+        cbMirror.isChecked = prefs.getBoolean("mirror", false)
+        cbFront.isChecked = prefs.getBoolean("front", false)
+        cbMirror.setOnCheckedChangeListener { _, checked ->
+            prefs.edit().putBoolean("mirror", checked).apply()
+            renderFrame(currentIdx)
+        }
+        cbFront.setOnCheckedChangeListener { _, checked ->
+            prefs.edit().putBoolean("front", checked).apply()
+            reanalyze()
         }
 
         seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
-                if (fromUser && frames.isNotEmpty()) {
-                    currentIdx = progress.coerceIn(0, frames.lastIndex)
+                if (fromUser) {
+                    currentIdx = progress
                     renderFrame(currentIdx)
                 }
             }
@@ -148,382 +178,283 @@ class MainActivity : AppCompatActivity() {
             }
             override fun onStopTrackingTouch(sb: SeekBar?) {}
         })
-
-        initLandmarker()
+        setControlsEnabled(false)
     }
 
-    private fun initLandmarker() {
-        val baseOptions = BaseOptions.builder()
-            .setModelAssetPath("face_landmarker.task")
-            .build()
-
-        val options = FaceLandmarker.FaceLandmarkerOptions.builder()
-            .setBaseOptions(baseOptions)
-            .setRunningMode(RunningMode.IMAGE)
-            .setNumFaces(4)
-            .build()
-
-        faceLandmarker = FaceLandmarker.createFromOptions(this, options)
+    private fun setControlsEnabled(enabled: Boolean) {
+        resultControls.forEach { it.isEnabled = enabled }
     }
 
-    private fun preprocessVideo(uri: Uri) {
+    private fun toast(message: String) {
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+    }
+
+    private fun processVideo(uri: Uri) {
         processJob?.cancel()
+        analysisJob?.cancel()
         pausePlayback()
-        frames.clear()
+        session = null
+        result = null
+        currentIdx = 0
         bitmapCache.evictAll()
         eyeGraph.clear()
-
-        btnPlayPause.isEnabled = false
-        btnReplay.isEnabled = false
-        seekBar.isEnabled = false
+        gazeOverlay.show(null, 1, 1)
+        setControlsEnabled(false)
         layoutProcessing.visibility = View.VISIBLE
         progressBar.progress = 0
         tvProgressDetail.text = "Menyiapkan video..."
-        tvStatus.text = "Pre-processing..."
+        tvStatus.text = "Memproses..."
 
-        processJob = lifecycleScope.launch(Dispatchers.Default) {
-            val cacheDir = File(cacheDir, "gaze_frames")
-            if (cacheDir.exists()) cacheDir.deleteRecursively()
-            cacheDir.mkdirs()
-
-            val retriever = MediaMetadataRetriever()
+        processJob = lifecycleScope.launch {
             try {
-                retriever.setDataSource(this@MainActivity, uri)
-                val durationMs = retriever.extractMetadata(
-                    MediaMetadataRetriever.METADATA_KEY_DURATION
-                )?.toLongOrNull() ?: 0L
-
-                val totalSteps = (durationMs / stepMs).coerceAtLeast(1L)
-                var timeMs = 0L
-                var stepIdx = 0L
-
-                var smoothH = 0f
-                var smoothV = 0f
-                var smoothDistCm = 0f
-                var prevRawH = 0f
-                var prevRawV = 0f
-                var dominantIsLeft = false
-                var eyeSwitchCooldown = 0
-
-                while (timeMs <= durationMs) {
-                    val rawFull = retriever.getFrameAtTime(
-                        timeMs * 1000L,
-                        MediaMetadataRetriever.OPTION_CLOSEST
-                    )
-                    if (rawFull != null) {
-                        val raw = scaleDownIfNeeded(rawFull, 720)
-                        val mpImage = BitmapImageBuilder(raw).build()
-                        val result = faceLandmarker?.detect(mpImage)
-                        val rays = mutableListOf<GazeOverlayView.GazeRay>()
-                        var cropBmp: Bitmap? = null
-                        var framePrimaryEye = if (dominantIsLeft) "L" else "R"
-                        var frameAssistEye = if (dominantIsLeft) "R" else "L"
-                        var frameDistCm = smoothDistCm
-
-                        if (result != null && result.faceLandmarks().isNotEmpty()) {
-                            val faceTargets = buildFaceTargets(result)
-                            val faces = result.faceLandmarks()
-
-                            for ((idx, lm) in faces.withIndex()) {
-                                if (lm.size <= 477) continue
-
-                                val nose = lm[1]
-                                val cheekL = lm[234]
-                                val cheekR = lm[454]
-                                val fore = lm[10]
-                                val chin = lm[152]
-
-                                val faceW = (cheekR.x() - cheekL.x()).coerceAtLeast(0.001f)
-                                val faceH = (chin.y() - fore.y()).coerceAtLeast(0.001f)
-                                val yawApprox = (((nose.x() - cheekL.x()) / faceW) - 0.5f) * 2.2f
-                                val pitchApprox = (((nose.y() - fore.y()) / faceH) - 0.52f) * 2.2f
-
-                                val estimatedFaceDistCm = (14.5f * 0.85f / faceW).coerceIn(22f, 180f)
-
-                                val rOuter = lm[33]; val rInner = lm[133]
-                                val rTop = lm[159]; val rBottom = lm[145]; val rIris = lm[468]
-
-                                val lOuter = lm[362]; val lInner = lm[263]
-                                val lTop = lm[386]; val lBottom = lm[374]; val lIris = lm[473]
-
-                                val rW = hypot(rInner.x() - rOuter.x(), rInner.y() - rOuter.y()).coerceAtLeast(0.001f)
-                                val rH = hypot(rBottom.x() - rTop.x(), rBottom.y() - rTop.y()).coerceAtLeast(0.001f)
-                                val rOpen = (rH / rW).coerceIn(0f, 0.5f)
-                                val rSpanX = (rInner.x() - rOuter.x()).let { if (abs(it) < 0.001f) 0.001f else it }
-                                val rSpanY = (rBottom.y() - rTop.y()).let { if (abs(it) < 0.001f) 0.001f else it }
-                                val rHRatio = ((rIris.x() - rOuter.x()) / rSpanX - 0.5f) * 2f
-                                val rVRatio = ((rIris.y() - rTop.y()) / rSpanY - 0.5f) * 2f
-
-                                val lW = hypot(lInner.x() - lOuter.x(), lInner.y() - lOuter.y()).coerceAtLeast(0.001f)
-                                val lH = hypot(lBottom.x() - lTop.x(), lBottom.y() - lTop.y()).coerceAtLeast(0.001f)
-                                val lOpen = (lH / lW).coerceIn(0f, 0.5f)
-                                val lSpanX = (lInner.x() - lOuter.x()).let { if (abs(it) < 0.001f) 0.001f else it }
-                                val lSpanY = (lBottom.y() - lTop.y()).let { if (abs(it) < 0.001f) 0.001f else it }
-                                val lHRatio = ((lIris.x() - lOuter.x()) / lSpanX - 0.5f) * 2f
-                                val lVRatio = ((lIris.y() - lTop.y()) / lSpanY - 0.5f) * 2f
-
-                                // Dominansi mata utama: pakai lebar piksel mata + bukaan kelopak + kedalaman Z
-                                // (di v6 zAdvantageLeft * 8.0 terlalu mendominasi sehingga mata kiri terus terpilih)
-                                val rMidZ = (rOuter.z() + rInner.z()) / 2f
-                                val lMidZ = (lOuter.z() + lInner.z()) / 2f
-                                val zDiff = (rMidZ - lMidZ) * 2.2f
-                                val widthDiff = (lW - rW) * 18.0f
-                                val openDiff = (lOpen - rOpen) * 1.4f
-                                val leftDominanceScore = zDiff + widthDiff + openDiff
-
-                                val useLeftPrimary = if (idx == 0) {
-                                    if (eyeSwitchCooldown > 0) eyeSwitchCooldown--
-                                    val wantLeft = leftDominanceScore > 0f
-                                    if (wantLeft != dominantIsLeft && abs(leftDominanceScore) > 0.16f && eyeSwitchCooldown == 0) {
-                                        dominantIsLeft = wantLeft
-                                        eyeSwitchCooldown = 4
-                                    }
-                                    dominantIsLeft
-                                } else {
-                                    leftDominanceScore > 0f
-                                }
-
-                                val pLabel = if (useLeftPrimary) "L" else "R"
-                                val aLabel = if (useLeftPrimary) "R" else "L"
-
-                                val pOrigin = if (useLeftPrimary) PointF(lIris.x(), lIris.y()) else PointF(rIris.x(), rIris.y())
-                                val aOrigin = if (useLeftPrimary) PointF(rIris.x(), rIris.y()) else PointF(lIris.x(), lIris.y())
-                                val pOpen = if (useLeftPrimary) lOpen else rOpen
-                                val aOpen = if (useLeftPrimary) rOpen else lOpen
-
-                                val rawH = (if (useLeftPrimary) lHRatio else rHRatio).coerceIn(-1.2f, 1.2f)
-                                val rawV = (if (useLeftPrimary) lVRatio else rVRatio).coerceIn(-1.2f, 1.2f)
-
-                                val dRawH = rawH - prevRawH
-                                val dRawV = rawV - prevRawV
-                                val isSaccade = abs(dRawH) > 0.18f || abs(dRawV) > 0.18f
-
-                                val lidFactor = ((pOpen - 0.07f) / 0.14f).coerceIn(0.18f, 1.0f)
-                                val sideFactor = (1f - (abs(yawApprox) * 0.45f)).coerceIn(0.4f, 1.0f)
-
-                                // Arah pandang murni mengikuti iris + sedikit koreksi pose (tanpa magnet anchor liar)
-                                val hEst = (rawH * 0.82f + yawApprox * 0.22f).coerceIn(-1f, 1f)
-                                val vEst = (rawV * lidFactor + pitchApprox * (1f - lidFactor * 0.45f) - (if (pOpen < 0.11f) 0.20f else 0f))
-                                    .coerceIn(-1f, 1f)
-
-                                val confidence = (lidFactor * 0.6f + sideFactor * 0.4f).coerceIn(0.2f, 1.0f)
-                                val reach = (0.18f + 0.28f * confidence).coerceIn(0.16f, 0.45f)
-                                val projPoint = PointF(
-                                    (pOrigin.x + hEst * reach * 1.38f).coerceIn(0.02f, 0.98f),
-                                    (pOrigin.y + vEst * reach * 1.05f).coerceIn(0.02f, 0.98f)
-                                )
-
-                                // Cek apakah di ujung/koridor ray ada wajah atau objek kontras (hanya konfirmasi lembut, tidak membelokkan garis)
-                                val objectTargets = detectDirectionalObjectTargets(raw, pOrigin, projPoint, result)
-                                val otherCandidates = (faceTargets + objectTargets).filterNot {
-                                    hypot(it.point.x - nose.x(), it.point.y - nose.y()) < 0.08f
-                                }
-                                val hit = findClosestConfirmation(projPoint, otherCandidates)
-                                val snappedKind = hit?.kind
-                                val isSnapped = snappedKind != null
-
-                                val rayLenNorm = hypot(projPoint.x - pOrigin.x, projPoint.y - pOrigin.y)
-                                val cmPerUnit = 14.5f / faceW
-                                val planarCm = rayLenNorm * cmPerUnit
-                                val depthFactor = (1.0f + (1.0f - abs(hEst)) * 0.35f + (if (vEst > 0.2f) 0.15f else 0.05f))
-                                val rawDistCm = (planarCm * depthFactor + estimatedFaceDistCm * 0.18f).coerceIn(10f, 250f)
-
-                                val assistTarget = if (aOpen > 0.06f) {
-                                    PointF(
-                                        (aOrigin.x + hEst * reach * 1.25f).coerceIn(0.02f, 0.98f),
-                                        (aOrigin.y + vEst * reach * 0.95f).coerceIn(0.02f, 0.98f)
-                                    )
-                                } else null
-
-                                if (idx == 0) {
-                                    framePrimaryEye = pLabel
-                                    frameAssistEye = aLabel
-                                    val emaAlpha = if (isSaccade) 0.55f else 0.32f
-                                    smoothH = smoothH * (1f - emaAlpha) + hEst * emaAlpha
-                                    smoothV = smoothV * (1f - emaAlpha) + vEst * emaAlpha
-                                    smoothDistCm = if (smoothDistCm == 0f) rawDistCm else smoothDistCm * 0.72f + rawDistCm * 0.28f
-                                    frameDistCm = smoothDistCm
-                                    prevRawH = rawH
-                                    prevRawV = rawV
-                                    cropBmp = cropEye(raw, pOrigin.x, pOrigin.y)
-                                }
-
-                                val label = when {
-                                    isSaccade -> "SCAN"
-                                    snappedKind == "FACE" -> "FACE"
-                                    snappedKind == "OBJECT" -> "OBJECT"
-                                    abs(yawApprox) > 0.55f -> "SIDE"
-                                    else -> "GAZE"
-                                }
-
-                                rays.add(
-                                    GazeOverlayView.GazeRay(
-                                        primaryOrigin = pOrigin,
-                                        primaryTarget = projPoint,
-                                        assistOrigin = if (aOpen > 0.06f) aOrigin else null,
-                                        assistTarget = assistTarget,
-                                        primaryEyeLabel = pLabel,
-                                        confidence = confidence,
-                                        lockStrength = 0f,
-                                        estimatedDistCm = frameDistCm,
-                                        label = label,
-                                        isSnappedToTarget = isSnapped
-                                    )
-                                )
-                            }
+                val done = withContext(Dispatchers.Default) {
+                    VideoAnalyzer(applicationContext).process(uri, { isActive }) { progress, count ->
+                        if (count % 5 == 0) runOnUiThread {
+                            progressBar.progress = (progress * 100).toInt()
+                            tvProgressDetail.text = "Memproses frame $count (${(progress * 100).toInt()}%)"
                         }
-
-                        val frameFile = File(cacheDir, "f_${stepIdx}.jpg")
-                        saveJpeg(raw, frameFile, 82)
-                        var cropPath: String? = null
-                        if (cropBmp != null) {
-                            val cropFile = File(cacheDir, "c_${stepIdx}.jpg")
-                            saveJpeg(cropBmp, cropFile, 88)
-                            cropPath = cropFile.absolutePath
-                        }
-
-                        frames.add(
-                            ProcessedFrame(
-                                timeMs = timeMs,
-                                framePath = frameFile.absolutePath,
-                                cropPath = cropPath,
-                                width = raw.width,
-                                height = raw.height,
-                                primaryEyeLabel = framePrimaryEye,
-                                assistEyeLabel = frameAssistEye,
-                                estDistCm = frameDistCm,
-                                rays = rays,
-                                hSmooth = smoothH,
-                                vSmooth = smoothV
-                            )
-                        )
-                    }
-
-                    stepIdx++
-                    val pct = ((stepIdx * 100) / totalSteps).toInt().coerceIn(0, 100)
-                    withContext(Dispatchers.Main) {
-                        progressBar.progress = pct
-                        tvProgressDetail.text = "Memproses frame... $pct% (${timeMs / 1000.0}s)"
-                    }
-                    timeMs += stepMs
-                }
-
-                withContext(Dispatchers.Main) {
-                    layoutProcessing.visibility = View.GONE
-                    if (frames.isNotEmpty()) {
-                        eyeGraph.setTimeline(frames.map { it.hSmooth }, frames.map { it.vSmooth })
-                        seekBar.max = frames.lastIndex
-                        seekBar.progress = 0
-                        seekBar.isEnabled = true
-                        btnPlayPause.isEnabled = true
-                        btnReplay.isEnabled = true
-                        currentIdx = 0
-                        renderFrame(0)
-                        tvStatus.text = "Siap (${frames.size} frame)"
-                        startPlayback()
-                    } else {
-                        tvStatus.text = "Tidak ada frame yang terbaca"
                     }
                 }
+                session = done
+                layoutProcessing.visibility = View.GONE
+                reanalyze(autoPlay = true)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                withContext(Dispatchers.Main) {
-                    layoutProcessing.visibility = View.GONE
-                    tvStatus.text = "Error: ${e.message}"
-                }
-            } finally {
-                retriever.release()
+                if (!isActive) return@launch
+                layoutProcessing.visibility = View.GONE
+                tvStatus.text = "Error: ${e.javaClass.simpleName}: ${e.message}"
             }
         }
     }
 
-    private fun buildFaceTargets(result: FaceLandmarkerResult): List<CandidateTarget> {
-        val list = mutableListOf<CandidateTarget>()
-        for (lm in result.faceLandmarks()) {
-            if (lm.size <= 152) continue
-            list.add(CandidateTarget(PointF(lm[1].x(), lm[1].y()), "FACE", 1.0f))
-            list.add(CandidateTarget(PointF(lm[13].x(), lm[13].y()), "FACE", 0.72f))
+    private fun loadCalibration() = Calibration(
+        offsetYaw = if (prefs.contains("offYaw")) prefs.getFloat("offYaw", 0f).toDouble() else null,
+        offsetPitch = if (prefs.contains("offPitch")) prefs.getFloat("offPitch", 0f).toDouble() else null,
+        distanceScale = prefs.getFloat("distScale", 1f).toDouble()
+    )
+
+    /** Tahap 2 (ringan): analisis ulang dari data yang sudah diekstrak. */
+    private fun reanalyze(autoPlay: Boolean = false) {
+        val s = session ?: return
+        if (s.observations.isEmpty()) {
+            tvStatus.text = "Tidak ada frame yang terbaca"
+            return
         }
-        return list
-    }
-
-    private fun detectDirectionalObjectTargets(
-        frame: Bitmap,
-        origin: PointF,
-        proj: PointF,
-        result: FaceLandmarkerResult
-    ): List<CandidateTarget> {
-        val gridX = 20
-        val gridY = 14
-        val small = Bitmap.createScaledBitmap(frame, gridX, gridY, true)
-        val faceCenters = result.faceLandmarks().mapNotNull { lm ->
-            if (lm.size > 1) PointF(lm[1].x(), lm[1].y()) else null
-        }
-
-        val rayDx = proj.x - origin.x
-        val rayDy = proj.y - origin.y
-        val rayLen = hypot(rayDx, rayDy).coerceAtLeast(0.001f)
-        val dirX = rayDx / rayLen
-        val dirY = rayDy / rayLen
-
-        var bestScore = 0f
-        var bestPt: PointF? = null
-
-        for (y in 1 until gridY - 1) {
-            for (x in 1 until gridX - 1) {
-                val nx = x.toFloat() / (gridX - 1)
-                val ny = y.toFloat() / (gridY - 1)
-                if (faceCenters.any { hypot(it.x - nx, it.y - ny) < 0.14f }) continue
-
-                val vx = nx - origin.x
-                val vy = ny - origin.y
-                val vLen = hypot(vx, vy)
-                if (vLen < 0.08f || vLen > 0.60f) continue
-
-                val dot = (vx * dirX + vy * dirY) / vLen
-                if (dot < 0.85f) continue
-
-                val c = lum(small.getPixel(x, y))
-                val grad = (
-                    abs(c - lum(small.getPixel(x - 1, y))) +
-                    abs(c - lum(small.getPixel(x + 1, y))) +
-                    abs(c - lum(small.getPixel(x, y - 1))) +
-                    abs(c - lum(small.getPixel(x, y + 1)))
-                ) / 4f
-
-                val weighted = grad * (dot * dot)
-                if (weighted > bestScore) {
-                    bestScore = weighted
-                    bestPt = PointF(nx, ny)
+        val calibration = loadCalibration()
+        val fov = if (cbFront.isChecked) 72.0 else 65.0
+        analysisJob?.cancel()
+        analysisJob = lifecycleScope.launch {
+            try {
+                val r = withContext(Dispatchers.Default) {
+                    val camera = PinholeCamera.fromLongSideFov(s.width, s.height, fov)
+                    val analysis = GazeAnalyzer.analyze(s.observations, camera, calibration)
+                    Result(camera, analysis, TargetResolver.resolve(s.observations, analysis, camera, calibration.distanceScale))
                 }
+                result = r
+                showTimeline(r.analysis)
+                setControlsEnabled(true)
+                seekBar.max = r.analysis.frames.lastIndex
+                currentIdx = currentIdx.coerceIn(0, r.analysis.frames.lastIndex)
+                val objects = if (s.objectDetection) "deteksi objek aktif" else "model objek tidak ada"
+                val mode = if (calibration.offsetYaw != null) "kalibrasi manual" else "kalibrasi otomatis"
+                tvStatus.text = "Siap: ${r.analysis.frames.size} frame, $objects, $mode"
+                if (autoPlay) {
+                    currentIdx = 0
+                    startPlayback()
+                } else {
+                    renderFrame(currentIdx)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                tvStatus.text = "Error analisis: ${e.javaClass.simpleName}: ${e.message}"
             }
         }
-        small.recycle()
+    }
 
-        return if (bestPt != null && bestScore > 16f) {
-            listOf(CandidateTarget(bestPt, "OBJECT", 0.8f))
-        } else {
-            emptyList()
+    private fun showTimeline(analysis: AnalysisResult) {
+        val frames = analysis.frames
+        val h = FloatArray(frames.size) { i -> frames[i].gaze?.let { (yawOf(it).toDeg() / 45.0).toFloat() } ?: Float.NaN }
+        val v = FloatArray(frames.size) { i -> frames[i].gaze?.let { (pitchOf(it).toDeg() / 45.0).toFloat() } ?: Float.NaN }
+        eyeGraph.setTimeline(h, v, BooleanArray(frames.size) { frames[it].state == GazeState.FIXATION })
+    }
+
+    private fun other(side: EyeSide) = if (side == EyeSide.LEFT) EyeSide.RIGHT else EyeSide.LEFT
+
+    /** "L" = mata kiri subjek. Video selfie yang tersimpan sebagai cermin perlu dibalik. */
+    private fun eyeName(side: EyeSide): String {
+        val anatomical = if (cbMirror.isChecked) other(side) else side
+        return if (anatomical == EyeSide.LEFT) "L" else "R"
+    }
+
+    private fun decode(path: String): Bitmap? =
+        bitmapCache.get(path) ?: BitmapFactory.decodeFile(path)?.also { bitmapCache.put(path, it) }
+
+    private fun renderFrame(index: Int) {
+        val s = session ?: return
+        val r = result ?: return
+        val f = r.analysis.frames.getOrNull(index) ?: return
+        val bitmap = decode(s.framePaths[index]) ?: return
+        ivVideoFrame.setImageBitmap(bitmap)
+        gazeOverlay.show(
+            buildOverlay(f, r.scene.targets[index], r.scene.boxes[index], r.camera),
+            bitmap.width, bitmap.height
+        )
+        showEyeCrop(f, bitmap, s.width)
+        eyeGraph.setCurrentIndex(index)
+        seekBar.progress = index
+
+        val primary = eyeName(f.primary)
+        val assist = eyeName(other(f.primary))
+        tvEyeDetailTitle.text = "Eye detail [$primary]"
+        val distance = if (f.face != null) "MATA-KAMERA ~${f.distanceCm.roundToInt()} cm" else "-"
+        tvModeBadge.text = "PRIMARY: $primary | ASSIST: $assist | $distance"
+        tvTime.text = String.format(
+            Locale.US, "%.2fs / %.2fs", f.timeMs / 1000.0, r.analysis.frames.last().timeMs / 1000.0
+        )
+    }
+
+    private fun buildOverlay(
+        f: FrameGaze, target: GazeTarget?, boxes: List<TrackedBox>, camera: PinholeCamera
+    ): GazeOverlayView.Frame {
+        fun norm(p: Vec2) = PointF((p.x / camera.width).toFloat(), (p.y / camera.height).toFloat())
+        fun rect(b: Box) = RectF(
+            (b.left / camera.width).toFloat(), (b.top / camera.height).toFloat(),
+            (b.right / camera.width).toFloat(), (b.bottom / camera.height).toFloat()
+        )
+        val targetBox = boxes.firstOrNull { target != null && it.id == target.trackId }
+        val others = boxes.filter { it !== targetBox }.map { GazeOverlayView.LabeledBox(rect(it.box), it.label) }
+        val marked = if (targetBox != null && target != null) GazeOverlayView.LabeledBox(
+            rect(targetBox.box), "${target.label} ~${target.distanceCm.roundToInt()} cm"
+        ) else null
+
+        val face = f.face
+        val eye = f.eye
+        val origin = f.origin
+        if (face == null || eye == null || origin == null) {
+            return GazeOverlayView.Frame(
+                null, null, null, emptyList(), marked, others,
+                "Wajah tidak terdeteksi", GazeState.NONE, false, false
+            )
         }
+        val assistSide = other(f.primary)
+        val assistOpen = if (assistSide == EyeSide.LEFT) f.openLeft else f.openRight
+        val assist = if (face.visibility(assistSide) > 0.3 && assistOpen > 0.45) {
+            norm(face.eye(assistSide).iris)
+        } else null
+
+        val gaze = f.gaze
+        var ticks = emptyList<GazeOverlayView.Tick>()
+        var toCamera = false
+        if (gaze != null && f.state != GazeState.BLINK) {
+            toCamera = target?.isCamera
+                ?: (gaze.angleDegTo((-origin).normalized()) <= TargetResolver.CAMERA_CONE_DEG)
+            if (!toCamera) {
+                // Sinar berakhir di objek yang dikenali; tanpa objek, panjang tetap 60 cm.
+                val end = origin + gaze * (target?.distanceCm ?: 60.0)
+                val line = end - eye
+                ticks = projectRay(camera, eye, line.normalized(), line.length())
+                    .map { GazeOverlayView.Tick(norm(it.pos), it.cm.roundToInt()) }
+            }
+        }
+
+        val state = when (f.state) {
+            GazeState.FIXATION -> "FIKSASI"
+            GazeState.SACCADE -> "SCAN"
+            GazeState.BLINK -> "KEDIP"
+            GazeState.NONE -> "-"
+        }
+        val what = when {
+            f.state == GazeState.BLINK -> ""
+            toCamera -> "menatap kamera ~${origin.length().roundToInt()} cm"
+            target != null -> "${target.label} ~${target.distanceCm.roundToInt()} cm"
+            f.state == GazeState.FIXATION -> "tak ada objek dikenali"
+            else -> ""
+        }
+        val tag = "[${eyeName(f.primary)}] $state ${(f.confidence * 100).roundToInt()}% $what"
+        return GazeOverlayView.Frame(
+            norm(face.eye(f.primary).iris), assist, ticks.lastOrNull()?.pos, ticks,
+            marked, others, tag, f.state, toCamera, target != null
+        )
     }
 
-    private fun findClosestConfirmation(
-        proj: PointF,
-        candidates: List<CandidateTarget>
-    ): CandidateTarget? {
-        return candidates
-            .filter { hypot(it.point.x - proj.x, it.point.y - proj.y) < 0.14f }
-            .minByOrNull { hypot(it.point.x - proj.x, it.point.y - proj.y) }
+    private fun showEyeCrop(f: FrameGaze, bitmap: Bitmap, analysisWidth: Int) {
+        val face = f.face ?: return
+        val eye = face.eye(f.primary)
+        val k = bitmap.width.toDouble() / analysisWidth
+        val w = (eye.widthPx * k * 1.8).toInt().coerceIn(16, bitmap.width)
+        val h = (w * 0.6).toInt().coerceIn(10, bitmap.height)
+        val x = (eye.iris.x * k - w / 2).toInt().coerceIn(0, bitmap.width - w)
+        val y = (eye.iris.y * k - h / 2).toInt().coerceIn(0, bitmap.height - h)
+        ivEyeCrop.setImageBitmap(Bitmap.createBitmap(bitmap, x, y, w, h))
     }
 
-    private fun lum(pixel: Int): Float {
-        return 0.299f * Color.red(pixel) + 0.587f * Color.green(pixel) + 0.114f * Color.blue(pixel)
+    private fun calibrateGaze() {
+        val r = result ?: return
+        val f = r.analysis.frames.getOrNull(currentIdx) ?: return
+        pausePlayback()
+        val offset = GazeAnalyzer.cameraCalibration(r.analysis, f.timeMs)
+        if (offset == null) {
+            toast("Frame ini kedip atau tanpa wajah. Pilih frame saat mata terbuka menatap kamera.")
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Kalibrasi tatapan")
+            .setMessage("Simpan hanya bila pada detik ini orang di video benar-benar menatap lensa kamera.")
+            .setPositiveButton("Simpan") { _, _ ->
+                prefs.edit()
+                    .putFloat("offYaw", offset.first.toFloat())
+                    .putFloat("offPitch", offset.second.toFloat())
+                    .apply()
+                reanalyze()
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    private fun calibrateDistance() {
+        val f = result?.analysis?.frames?.getOrNull(currentIdx)
+        if (f == null || f.face == null || f.distanceCm <= 0) {
+            toast("Pilih frame yang wajahnya terdeteksi.")
+            return
+        }
+        pausePlayback()
+        val input = EditText(this)
+        input.inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+        input.hint = "cm"
+        AlertDialog.Builder(this)
+            .setTitle("Jarak asli kamera ke mata di frame ini (cm)")
+            .setView(input)
+            .setPositiveButton("Simpan") { _, _ ->
+                val real = input.text.toString().replace(',', '.').toDoubleOrNull()
+                if (real != null && real >= 10 && real <= 500) {
+                    val scale = (prefs.getFloat("distScale", 1f) * real / f.distanceCm).coerceIn(0.5, 2.0)
+                    prefs.edit().putFloat("distScale", scale.toFloat()).apply()
+                    reanalyze()
+                } else {
+                    toast("Isi angka antara 10 dan 500 cm.")
+                }
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    private fun step(delta: Int) {
+        val count = result?.analysis?.frames?.size ?: return
+        pausePlayback()
+        currentIdx = (currentIdx + delta).coerceIn(0, count - 1)
+        renderFrame(currentIdx)
     }
 
     private fun startPlayback() {
+        val frames = result?.analysis?.frames ?: return
         if (frames.isEmpty()) return
         if (currentIdx >= frames.lastIndex) currentIdx = 0
         isPlaying = true
         btnPlayPause.text = "Pause"
+        playStartWall = SystemClock.uptimeMillis()
+        playStartMedia = frames[currentIdx].timeMs
         handler.removeCallbacks(playbackRunnable)
         handler.post(playbackRunnable)
     }
@@ -534,62 +465,11 @@ class MainActivity : AppCompatActivity() {
         handler.removeCallbacks(playbackRunnable)
     }
 
-    private fun decodeCached(path: String): Bitmap? {
-        bitmapCache.get(path)?.let { return it }
-        return BitmapFactory.decodeFile(path)?.also { bitmapCache.put(path, it) }
-    }
-
-    private fun renderFrame(index: Int) {
-        if (index !in frames.indices) return
-        val f = frames[index]
-        decodeCached(f.framePath)?.let { ivVideoFrame.setImageBitmap(it) }
-        if (f.cropPath != null) {
-            decodeCached(f.cropPath)?.let { ivEyeCrop.setImageBitmap(it) }
-        }
-        gazeOverlay.updateRays(f.rays, f.width, f.height)
-        eyeGraph.setCurrentIndex(index)
-        seekBar.progress = index
-        tvEyeDetailTitle.text = "Eye detail [${f.primaryEyeLabel}]"
-        tvModeBadge.text = "PRIMARY: ${f.primaryEyeLabel} | ASSIST: ${f.assistEyeLabel} | EST: ~${f.estDistCm.toInt()} cm"
-        val dur = frames.last().timeMs / 1000.0
-        tvTime.text = "${"%.1f".format(f.timeMs / 1000.0)}s / ${"%.1f".format(dur)}s"
-    }
-
-    private fun scaleDownIfNeeded(src: Bitmap, maxDim: Int): Bitmap {
-        val largest = maxOf(src.width, src.height)
-        if (largest <= maxDim) return src
-        val ratio = maxDim.toFloat() / largest.toFloat()
-        return Bitmap.createScaledBitmap(
-            src,
-            (src.width * ratio).toInt().coerceAtLeast(1),
-            (src.height * ratio).toInt().coerceAtLeast(1),
-            true
-        )
-    }
-
-    private fun saveJpeg(bmp: Bitmap, file: File, quality: Int) {
-        FileOutputStream(file).use { out ->
-            bmp.compress(Bitmap.CompressFormat.JPEG, quality, out)
-        }
-    }
-
-    private fun cropEye(src: Bitmap, normX: Float, normY: Float): Bitmap? {
-        val boxW = (src.width * 0.14f).toInt().coerceAtLeast(32)
-        val boxH = (src.height * 0.08f).toInt().coerceAtLeast(24)
-        val cx = (normX * src.width).toInt()
-        val cy = (normY * src.height).toInt()
-        val left = (cx - boxW / 2).coerceIn(0, src.width - 1)
-        val top = (cy - boxH / 2).coerceIn(0, src.height - 1)
-        val w = boxW.coerceAtMost(src.width - left)
-        val h = boxH.coerceAtMost(src.height - top)
-        return if (w > 0 && h > 0) Bitmap.createBitmap(src, left, top, w, h) else null
-    }
-
     override fun onDestroy() {
         super.onDestroy()
         pausePlayback()
         processJob?.cancel()
+        analysisJob?.cancel()
         bitmapCache.evictAll()
-        faceLandmarker?.close()
     }
 }
